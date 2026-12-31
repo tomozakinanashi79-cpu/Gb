@@ -1,0 +1,289 @@
+name: Build Mihon Khmer
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build.yml']
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get Mihon
+        run: git clone --depth 1 --branch v0.21.3 https://github.com/mihonapp/mihon app-src
+      - uses: actions/setup-java@v4
+        with:
+          java-version: 21
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@v4
+      # keeps the same signature, so a new build installs over the old one
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+      - name: Add Khmer translation
+        working-directory: app-src
+        run: |
+          mkdir -p app/src/main/java/mihon/khmer
+          cat > app/src/main/java/mihon/khmer/KhmerTranslator.kt <<'KOTLIN'
+          package mihon.khmer
+
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.text.Layout
+          import android.text.StaticLayout
+          import android.text.TextPaint
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.io.InputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.Executors
+          import java.util.concurrent.Future
+          import java.util.concurrent.FutureTask
+
+          /** Translates a downloaded page to Khmer and returns the new picture. */
+          object KhmerTranslator {
+              @Volatile var key: () -> String = { "" }
+
+              @Volatile var model: () -> String = { "" }
+
+              private val pool = Executors.newFixedThreadPool(2)
+              private val jobs = ConcurrentHashMap<String, Future<File>>()
+
+              /** Start early, while Mihon is still loading ahead. */
+              fun prepare(file: File) {
+                  if (key().isBlank()) return
+                  job(file)
+              }
+
+              fun open(file: File): InputStream {
+                  if (key().isBlank() || !file.exists()) return file.inputStream()
+                  return job(file).get().inputStream()
+              }
+
+              private fun job(file: File): Future<File> {
+                  val dir = File(file.parentFile?.parentFile, "khmer_pages").apply { mkdirs() }
+                  val out = File(dir, "${file.name}-${modelName()}.jpg")
+                  val task = FutureTask {
+                      if (out.exists()) {
+                          out
+                      } else {
+                          try {
+                              translate(file, out)
+                          } catch (e: Throwable) {
+                              // show the reason on the page, and try again next time
+                              errorPage(file, File(dir, "error-${file.name}.jpg"), e.message ?: e.javaClass.simpleName)
+                          } finally {
+                              jobs.remove(out.path)
+                          }
+                      }
+                  }
+                  val running = jobs.putIfAbsent(out.path, task)
+                  if (running != null) return running
+                  pool.execute(task)
+                  return task
+              }
+
+              private fun modelName() = model().trim().ifEmpty { "gemini-3.5-flash-lite" }
+
+              private fun load(file: File): Bitmap? =
+                  BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inMutable = true })
+
+              private fun save(bitmap: Bitmap, out: File): File {
+                  val part = File(out.path + ".part")
+                  part.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                  part.renameTo(out)
+                  bitmap.recycle()
+                  return out
+              }
+
+              private fun errorPage(file: File, out: File, message: String): File {
+                  val bitmap = load(file) ?: return file
+                  val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.WHITE
+                      textSize = bitmap.width / 30f
+                  }
+                  val layout = layout("Khmer: ${message.take(160)}", paint, bitmap.width - 24)
+                  val canvas = Canvas(bitmap)
+                  canvas.drawRect(0f, 0f, bitmap.width.toFloat(), layout.height + 24f, Paint().apply { color = Color.rgb(170, 30, 50) })
+                  canvas.translate(12f, 12f)
+                  layout.draw(canvas)
+                  return save(bitmap, out)
+              }
+
+              private class Bubble(val box: RectF, val text: String, val bg: Int, val fg: Int)
+
+              private fun translate(file: File, out: File): File {
+                  val page = load(file) ?: return file // animated or unknown picture type
+                  val bubbles = mutableListOf<Bubble>()
+                  // long strips are sent in overlapping pieces; each bubble belongs to one piece
+                  val piece = (page.width * 2).coerceAtLeast(800)
+                  val margin = piece / 8
+                  var top = 0
+                  while (top < page.height) {
+                      val end = minOf(page.height, top + piece)
+                      val from = (top - margin).coerceAtLeast(0)
+                      val to = minOf(page.height, end + margin)
+                      val crop = Bitmap.createBitmap(page, 0, from, page.width, to - from)
+                      for (bubble in ask(crop, from)) {
+                          val middle = bubble.box.centerY()
+                          if (middle >= top && middle < end) bubbles += bubble
+                      }
+                      if (crop !== page) crop.recycle()
+                      top = end
+                  }
+                  val canvas = Canvas(page)
+                  for (bubble in bubbles) draw(canvas, bubble)
+                  return save(page, out)
+              }
+
+              private fun ask(crop: Bitmap, offset: Int): List<Bubble> {
+                  val scale = minOf(1f, 800f / crop.width)
+                  val small = if (scale < 1f) {
+                      Bitmap.createScaledBitmap(crop, 800, (crop.height * scale).toInt().coerceAtLeast(1), true)
+                  } else {
+                      crop
+                  }
+                  val jpeg = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
+                  if (small !== crop) small.recycle()
+
+                  val prompt = "You translate manhwa from English to natural spoken Khmer. Find EVERY speech bubble, " +
+                      "narration box and system message (skip sound effects and watermarks). Reply with a JSON array: " +
+                      "[{\"box\":[ymin,xmin,ymax,xmax],\"km\":\"...\",\"bg\":\"#rrggbb\",\"fg\":\"#rrggbb\"}]. " +
+                      "box is 0-1000 and tightly covers all the English letters of that bubble. bg is the colour " +
+                      "behind the letters, fg the letter colour. Reply [] if there is no text."
+                  val parts = JSONArray()
+                      .put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))))
+                      .put(JSONObject().put("text", prompt))
+                  val body = JSONObject()
+                      .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                      .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+
+                  val connection = URL("https://generativelanguage.googleapis.com/v1beta/models/${modelName()}:generateContent")
+                      .openConnection() as HttpURLConnection
+                  connection.requestMethod = "POST"
+                  connection.connectTimeout = 20_000
+                  connection.readTimeout = 60_000
+                  connection.doOutput = true
+                  connection.setRequestProperty("Content-Type", "application/json")
+                  connection.setRequestProperty("x-goog-api-key", key().trim())
+                  val response = try {
+                      connection.outputStream.use { it.write(body.toString().toByteArray()) }
+                      val code = connection.responseCode
+                      if (code != 200) {
+                          val detail = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                          error("Gemini HTTP $code ${detail.take(120)}")
+                      }
+                      connection.inputStream.bufferedReader().use { it.readText() }
+                  } finally {
+                      connection.disconnect()
+                  }
+
+                  val content = JSONObject(response).getJSONArray("candidates").getJSONObject(0)
+                      .getJSONObject("content").getJSONArray("parts")
+                  val text = (0 until content.length()).joinToString("") { content.getJSONObject(it).optString("text") }
+                  val found = JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1))
+                  return (0 until found.length()).mapNotNull { i ->
+                      val item = found.getJSONObject(i)
+                      val box = item.optJSONArray("box")
+                      val km = item.optString("km")
+                      if (box == null || box.length() != 4 || km.isBlank()) return@mapNotNull null
+                      val x = crop.width / 1000f
+                      val y = crop.height / 1000f
+                      Bubble(
+                          RectF(
+                              box.getDouble(1).toFloat() * x,
+                              offset + box.getDouble(0).toFloat() * y,
+                              box.getDouble(3).toFloat() * x,
+                              offset + box.getDouble(2).toFloat() * y,
+                          ),
+                          km,
+                          colour(item.optString("bg"), Color.WHITE),
+                          colour(item.optString("fg"), Color.BLACK),
+                      )
+                  }
+              }
+
+              private fun colour(value: String, fallback: Int) =
+                  if (value.matches(Regex("#[0-9a-fA-F]{6}"))) Color.parseColor(value) else fallback
+
+              private fun layout(text: String, paint: TextPaint, width: Int): StaticLayout =
+                  StaticLayout.Builder.obtain(text, 0, text.length, paint, width.coerceAtLeast(1))
+                      .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                      .build()
+
+              private fun draw(canvas: Canvas, bubble: Bubble) {
+                  val area = RectF(bubble.box).apply { inset(-width() * 0.05f, -height() * 0.08f) }
+                  val corner = minOf(area.width(), area.height()) * 0.3f
+                  canvas.drawRoundRect(area, corner, corner, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bubble.bg })
+
+                  val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = bubble.fg
+                      textSize = (canvas.width / 22f)
+                  }
+                  var text = layout(bubble.text, paint, area.width().toInt())
+                  while (text.height > area.height() && paint.textSize > 10f) {
+                      paint.textSize -= 1f
+                      text = layout(bubble.text, paint, area.width().toInt())
+                  }
+                  canvas.save()
+                  canvas.translate(area.left, area.centerY() - text.height / 2f)
+                  text.draw(canvas)
+                  canvas.restore()
+              }
+          }
+          KOTLIN
+          cat > patch.py <<'PATCH'
+          def sub(path, old, new):
+              text = open(path).read()
+              assert text.count(old) == 1, (path, old)
+              open(path, 'w').write(text.replace(old, new))
+
+          base = 'app/src/main/java/eu/kanade/'
+          sub(base + 'tachiyomi/ui/reader/setting/ReaderPreferences.kt', '    // region General\n', '''    // region General
+
+              val khmerKey: Preference<String> = preferenceStore.getString("khmer_gemini_key", "")
+
+              val khmerModel: Preference<String> = preferenceStore.getString("khmer_gemini_model", "gemini-3.5-flash-lite")
+
+              init {
+                  mihon.khmer.KhmerTranslator.key = { khmerKey.get() }
+                  mihon.khmer.KhmerTranslator.model = { khmerModel.get() }
+              }
+          ''')
+          sub(base + 'presentation/more/settings/screen/SettingsReaderScreen.kt', '''        return listOf(
+                      Preference.PreferenceItem.ListPreference(
+                          preference = readerPref.defaultReadingMode,''', '''        return listOf(
+                      Preference.PreferenceItem.EditTextPreference(
+                          preference = readerPref.khmerKey,
+                          title = "Khmer translation: Gemini key",
+                          subtitle = "Paste your key. Leave empty to turn translation off.",
+                      ),
+                      Preference.PreferenceItem.EditTextPreference(
+                          preference = readerPref.khmerModel,
+                          title = "Khmer translation: Gemini model",
+                      ),
+                      Preference.PreferenceItem.ListPreference(
+                          preference = readerPref.defaultReadingMode,''')
+          sub(base + 'tachiyomi/ui/reader/loader/HttpPageLoader.kt',
+              '            page.stream = { chapterCache.getImageFile(imageUrl).inputStream() }\n',
+              '''            page.stream = { mihon.khmer.KhmerTranslator.open(chapterCache.getImageFile(imageUrl)) }
+                      mihon.khmer.KhmerTranslator.prepare(chapterCache.getImageFile(imageUrl))
+          ''')
+          print('patched')
+          PATCH
+          python3 patch.py
+      - name: Build
+        working-directory: app-src
+        run: ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mihon-khmer-apk
+          path: app-src/app/build/outputs/apk/debug/*arm64-v8a*.apk
